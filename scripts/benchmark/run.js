@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:net";
@@ -8,24 +7,19 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
+import { profiles, prepareCorpus } from "./profiles.js";
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 
-const corpusPath = "job-dsl-plugin-job-dsl-1.93/job-dsl-core/src/main/groovy";
-const enumPaths = [
-    "helpers/publisher/CoberturaContext.groovy",
-    "helpers/triggers/BuildResultTriggerContext.groovy",
-    "views/ListView.groovy",
-    "views/portlets/TestTrendChartContext.groovy",
-].map((file) => join("javaposse/jobdsl/dsl", file));
-const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const loopback = "127.0.0.1";
-const [archivePath, baseRef, candidateRef] = process.argv.slice(2);
-assert(process.argv.length === 5, "Usage: node scripts/benchmark/run.js <job-dsl-1.93.tar.gz> <baseline> <candidate>");
-const archive = fs.readFileSync(archivePath);
-assert.equal(sha256(archive), "cc7cc7b7b3cfb8ed24c56442d4c2f7dab7f9dbd21fc162e98eb8a4bc9c36499b", "Expected pinned Job DSL 1.93 archive");
+const [baseRef, candidateRef, option, size] = process.argv.slice(2);
+assert(
+    process.argv.length === 4 || (process.argv.length === 6 && option === "--size" && Object.hasOwn(profiles, size)),
+    "Usage: node scripts/benchmark/run.js <baseline> <candidate> [--size " + Object.keys(profiles).join("|") + "]",
+);
+const sizes = size ? [size] : Object.keys(profiles);
 const modules = join(repo, "node_modules");
 assert(fs.existsSync(modules), "Expected existing repository node_modules");
 const git = (...args) => execFileSync("git", args, { cwd: repo, maxBuffer: 64 * 1024 * 1024 });
@@ -124,6 +118,7 @@ async function withDaemons(name, workload) {
     const ports = await choosePorts();
     const daemons = [];
     const failures = [];
+    let result;
     try {
         for (const [i, variant] of variants.entries()) {
             variant.port = ports[i];
@@ -133,7 +128,7 @@ async function withDaemons(name, workload) {
         }
         await Promise.all(daemons.map((daemon) => daemon.check()));
         console.log(JSON.stringify({ name, ports }));
-        await workload();
+        result = await workload();
         await Promise.all(daemons.map((daemon) => daemon.check()));
     } catch (error) {
         failures.push(error);
@@ -148,6 +143,7 @@ async function withDaemons(name, workload) {
     }
     if (failures.length) throw new AggregateError(failures, `${name} failed`);
     console.log(JSON.stringify({ closedPorts: ports }));
+    return result;
 }
 
 // Include unexpected files, not just the input glob. Compare Buffers, not decoded text.
@@ -163,6 +159,21 @@ function snapshot(root) {
     return new Map(files.map((file) => [file, fs.readFileSync(join(root, file))]));
 }
 
+// Assertion failures block one workload. Infrastructure failures abort the run.
+function classifyFailure(error, label, dir) {
+    if (error.killed && error.signal === "SIGTERM" && !interrupt.signal.aborted) {
+        assert.fail(`${dir}: preflight exceeded five minutes`);
+    }
+    // A validation rejection is a failed comparison, not a timing sample.
+    if (error.code === 1 && !error.stderr && error.stdout?.startsWith("{")) {
+        const files = Object.values(JSON.parse(error.stdout).files);
+        const failures = files.flatMap((file) => file.errors.filter((e) => e.rule === "NglFixValidationError"));
+        if (failures.some((e) => e.fixValidation?.reason !== "syntax_error")) throw new Error(`${label}/${dir}: verification unavailable`);
+        if (failures.length) assert.fail(`${dir}: ${failures.length} syntax rejections`);
+    }
+    throw new Error(`${label}/${dir}: exit ${error.code ?? error.signal}, stderr: ${error.stderr || error.message}`);
+}
+
 async function inspect(variant, label, seed, flags) {
     const { cwd, port, tmp, dir } = variant;
     const sample = join(cwd, "sample");
@@ -175,14 +186,19 @@ async function inspect(variant, label, seed, flags) {
     const result = await run(process.execPath, args, {
         cwd,
         env: { ...env, SERVER_PORT: String(port), TMPDIR: tmp },
-        timeout: 90000,
-        maxBuffer: 64 * 1024 * 1024,
+        timeout: 300000,
+        maxBuffer: 512 * 1024 * 1024,
         signal: interrupt.signal,
-    }).catch((error) => {
-        throw new Error(`${label}/${dir}: exit ${error.code ?? error.signal}, stderr: ${error.stderr || error.message}`);
-    });
+    }).catch((error) => classifyFailure(error, label, dir));
     assert.equal(result.stderr, "", `${label}/${dir}: stderr: ${result.stderr}`);
-    const stdout = result.stdout.replaceAll(`${sample}/`, "sample/");
+    // CodeNarc embeds a JVM-specific object identity in this warning. Keep the constant value.
+    const stdout = result.stdout
+        .replaceAll(`${sample}/`, "sample/")
+        .replace(
+            /("msg":"The ternary expression contains the constant org\.codehaus\.groovy\.ast\.expr\.ConstantExpression@)[0-9a-f]+(?=\[)/g,
+            "$1<id>",
+        );
+
     const report = JSON.parse(stdout);
     const after = snapshot(sample);
     assert.deepEqual([...after.keys()], [...before.keys()]);
@@ -206,51 +222,50 @@ async function inspect(variant, label, seed, flags) {
     return { before, after, changed, stdout, report };
 }
 
-async function compare(label, seed, flags, expectedChanges, gaps) {
-    const results = [];
-    for (const variant of variants) results.push(await inspect(variant, label, seed, flags));
-    const [base, standard, validated] = results;
-    for (const [i, result] of results.entries()) {
-        const context = `${label}/${variants[i].dir}`;
-        assert.deepEqual([...result.before.keys()], [...base.before.keys()]);
-        for (const [id, bytes] of base.after) {
-            assert(result.before.get(id).equals(base.before.get(id)), `${context}: input differs: ${id}`);
-            assert(result.after.get(id).equals(bytes), `${context}: disk differs: ${id}`);
-        }
-        if (expectedChanges !== undefined) assert.equal(result.changed.length, expectedChanges, context);
-        if (gaps) {
-            const actual = enumPaths.map((id) =>
-                [
-                    ...result.after
-                        .get(id)
-                        .toString()
-                        .matchAll(/\benum [^\n]*\{[^\S\n]*\n(\s*?)(?=\S)/g),
-                ].map((match) => (match[1].match(/\n/g) ?? []).length),
-            );
-            assert.deepEqual(
-                actual,
-                gaps.map((gap) => [gap]),
-            );
+async function compare(label, seed, flags, expectedChanges) {
+    const base = await inspect(variants[0], label, seed, flags);
+    if (expectedChanges !== undefined) assert.equal(base.changed.length, expectedChanges, label);
+
+    for (const variant of variants.slice(1)) {
+        const result = await inspect(variant, label, seed, flags);
+        const context = label + "/" + variant.dir;
+        assert(isDeepStrictEqual(result.before, base.before), context + ": inputs differ");
+        assert(isDeepStrictEqual(result.after, base.after), context + ": output files differ");
+        if (variant.dir === "default") {
+            assert(result.stdout === base.stdout, context + ": JSON differs");
+        } else {
+            assert(isDeepStrictEqual(result.report.files, base.report.files), context + ": diagnostics differ");
+            // Control lint can omit summary fields in the baseline. Compare every field it provides.
+            for (const [key, value] of Object.entries(base.report.summary)) {
+                assert.deepEqual(result.report.summary[key], value, context + ": " + key);
+            }
         }
     }
-    assert(standard.stdout === base.stdout, label + ": default JSON differs from baseline");
-    assert.deepEqual(validated.report.files, base.report.files, label + ": diagnostics differ");
-    // Control lint can omit summary fields in the baseline. Compare every field it provides.
-    for (const [key, value] of Object.entries(base.report.summary)) {
-        assert.deepEqual(validated.report.summary[key], value, label + ": " + key);
-    }
-    console.log(
-        JSON.stringify({
-            label,
-            changed: base.changed.length,
-            diskMatches: true,
-            defaultJsonMatches: true,
-            validatedJsonMatches: validated.stdout === base.stdout,
-        }),
-    );
+    console.log(`${label}: parity checks passed; changed files: ${base.changed.length}`);
+    return base.after;
 }
 
-async function preflight() {
+// Only the complete Job DSL corpus has these known first-pass and final-pass expectations.
+async function checkJobDsl() {
+    const enumPaths = [
+        "helpers/publisher/CoberturaContext.groovy",
+        "helpers/triggers/BuildResultTriggerContext.groovy",
+        "views/ListView.groovy",
+        "views/portlets/TestTrendChartContext.groovy",
+    ].map((file) => join("javaposse/jobdsl/dsl", file));
+    function checkGaps(files, expected) {
+        for (const [index, id] of enumPaths.entries()) {
+            const matches = files
+                .get(id)
+                .toString()
+                .matchAll(/\benum [^\n]*\{[^\S\n]*\n(\s*?)(?=\S)/g);
+            assert.deepEqual(
+                Array.from(matches, (match) => match[1].split("\n").length - 1),
+                [expected[index]],
+                id,
+            );
+        }
+    }
     const enums = join(sandbox, "enums");
     for (const id of enumPaths) {
         fs.mkdirSync(dirname(join(enums, id)), { recursive: true });
@@ -258,64 +273,97 @@ async function preflight() {
     }
     const stable = [1, 1, 1, 1];
     const singlePass = [6, 5, 3, 4];
-    await compare("enum-format", enums, ["--format"], 4, stable);
-    await compare("enum-no-change", null, ["--format"], 0, stable);
-    await compare("enum-format-nolintafter", enums, ["--format", "--nolintafter"], 4, singlePass);
-    await compare("format", pristine, ["--format"], 327, stable);
-    await compare("format-nolintafter", pristine, ["--format", "--nolintafter"], 327, singlePass);
-    // These are also the three successive states of the timed full workload.
-    await compare("lint", pristine, [], 0);
-    await compare("fix", null, ["--fix"], 327);
-    await compare("format-after-fix", null, ["--format"]);
+    checkGaps(await compare("enum-format", enums, ["--format"], 4), stable);
+    checkGaps(await compare("enum-no-change", null, ["--format"], 0), stable);
+    checkGaps(await compare("enum-format-nolintafter", enums, ["--format", "--nolintafter"], 4), singlePass);
+    checkGaps(await compare("format", pristine, ["--format"], 327), stable);
+    checkGaps(await compare("format-nolintafter", pristine, ["--format", "--nolintafter"], 327), singlePass);
 }
 
-async function measure(name) {
+const workloads = { lint: [], fix: ["--fix"], format: ["--format"] };
+async function preflight(profile) {
+    const { checkJobDsl: jobDsl, count } = profiles[profile];
+    const blocked = new Map();
+    for (const [task, flags] of Object.entries(workloads)) {
+        try {
+            if (jobDsl && task === "format") {
+                // A failed fix leaves no comparable input for the chained format check.
+                if (!blocked.has("fix")) await compare("format-after-fix", null, flags);
+                await checkJobDsl();
+                continue;
+            }
+            const expected = { lint: 0, fix: jobDsl ? count : undefined };
+            await compare(task, pristine, flags, expected[task]);
+        } catch (error) {
+            if (!(error instanceof assert.AssertionError)) throw error;
+            blocked.set(task, error.message.split("\n")[0]);
+            console.error("%s/%s blocked: %s", profile, task, error.message);
+        }
+    }
+    return blocked;
+}
+
+async function measure(name, flags) {
     const enter = 'cd "./$BENCH_VARIANT"';
-    const report = join(reports, `${name}.md`);
-    const args = [
-        "--shell",
-        "sh",
-        "--warmup",
-        "4",
-        "--runs",
-        "5",
-        "--show-output",
-        "--prepare",
-        `${enter} && rm -rf sample && cp -R ../pristine sample`,
-        "--cleanup",
-        `${enter} && rm -rf sample`,
-        "--export-markdown",
-        report,
-        "--export-json",
-        join(reports, `${name}.json`),
-    ];
-    for (const { dir, revision, port, flags } of variants) {
-        const lint = [`"$BENCH_NODE" product/lib/index.js --files 'sample/**/*.groovy' --failon none --output none`, ...flags].join(" ");
-        const fix = `${lint} --fix`;
-        const format = `${lint} --format`;
-        const command = { lint, fix, format, full: `${lint} && ${fix} && ${format}` }[name];
-        args.push("--env", `BENCH_VARIANT=${dir} SERVER_PORT=${port}`);
-        args.push("-n", `${name}: ${dir} ${revision.slice(0, 10)}`, `${enter} && export TMPDIR="$PWD/tmp-${name}" && ${command}`);
+    const report = join(reports, name + ".json");
+    const args = ["--shell", "sh", "--warmup", "4", "--runs", "5", "--show-output", "--export-json", report];
+    args.push("--prepare", `${enter} && rm -rf sample && cp -R ../pristine sample`);
+    args.push("--cleanup", `${enter} && rm -rf sample`);
+    const cli = `"$BENCH_NODE" product/lib/index.js --files 'sample/**/*.groovy' --failon none --output none`;
+    for (const variant of variants) {
+        const command = [cli, ...variant.flags, ...flags].join(" ");
+        args.push("--env", `BENCH_VARIANT=${variant.dir} SERVER_PORT=${variant.port}`);
+        args.push("-n", `${name}: ${variant.dir} ${variant.revision.slice(0, 10)}`, `${enter} && export TMPDIR="$PWD/tmp-${name}" && ${command}`);
     }
     const child = spawn("hyperfine", args, {
         cwd: sandbox,
         env: { ...env, BENCH_NODE: process.execPath },
         stdio: "inherit",
-        timeout: 1800000,
+        timeout: 3600000,
         signal: interrupt.signal,
     });
     const [status, signal] = await once(child, "close");
     assert.equal(status, 0, `${name}: Hyperfine failed (${signal ?? status})`);
-    console.log(fs.readFileSync(report, "utf8"));
+    return JSON.parse(fs.readFileSync(report, "utf8")).results;
+}
+
+function reportRows(profile, workload, results) {
+    const means = Object.fromEntries(results.map((r) => [r.environment.BENCH_VARIANT, r.summary.time_wall_clock.mean]));
+    const delta = (value, ref) => ((value / ref - 1) * 100).toFixed(2) + "%";
+    return results.map(({ environment, summary }) => {
+        const mode = environment.BENCH_VARIANT;
+        const { mean, median, stddev } = summary.time_wall_clock;
+        const stats = [mean, median, stddev].map((seconds) => seconds.toFixed(3));
+        const peak = (summary.memory_peak_resident.max / 2 ** 20).toFixed(1);
+        const cost = mode === "validated" ? delta(mean, means.default) : "—";
+        return [profile, workload, mode, ...stats, peak, delta(mean, means.baseline), cost].join(" | ");
+    });
+}
+
+async function benchmark(profile) {
+    console.log("Checking", profile);
+    prepareCorpus(profiles[profile], pristine);
+    assert.equal(snapshot(pristine).size, profiles[profile].count);
+    const blocked = await withDaemons(profile + "-preflight", () => preflight(profile));
+    const rows = [];
+    for (const [task, flags] of Object.entries(workloads)) {
+        if (blocked.has(task)) {
+            process.exitCode = 1;
+            rows.push(`${profile} | ${task} | BLOCKED: ${blocked.get(task)} | — | — | — | — | — | —`);
+            continue;
+        }
+        const name = profile + "-" + task;
+        const results = await withDaemons(name, () => measure(name, flags));
+        rows.push(...reportRows(profile, task, results));
+    }
+    fs.rmSync(pristine, { recursive: true });
+    return rows;
 }
 
 try {
     const java = spawnSync("java", ["-version"], { cwd: sandbox, env, timeout: 10000, encoding: "utf8" });
     const version = java.stderr?.match(/version "((\d+)[^"]*)"/);
     assert(java.status === 0 && version && Number(version[2]) >= 17 && Number(version[2]) <= 25, `Expected Java 17–25: ${java.stderr ?? java.error}`);
-    fs.mkdirSync(pristine);
-    execFileSync("tar", ["-xzf", "-", "-C", pristine, "--strip-components=5", corpusPath], { input: archive, cwd: sandbox });
-    assert.equal([...snapshot(pristine).keys()].filter((id) => id.endsWith(".groovy")).length, 327);
     for (const variant of variants) {
         variant.cwd = join(sandbox, variant.dir);
         fs.mkdirSync(variant.cwd);
@@ -335,15 +383,24 @@ try {
         hyperfine,
         platform: process.platform,
         arch: process.arch,
-        corpus: sha256(archive),
+        profiles: sizes.map((name) => ({
+            name,
+            count: profiles[name].count,
+            archive: profiles[name].source.archive,
+            sha256: profiles[name].source.sha256,
+        })),
     };
     console.log(metadata);
-    await withDaemons("preflight", preflight);
     reports = fs.mkdtempSync(join(tmpdir(), "ngl-reports-"));
-    console.log("Reports:", reports);
     fs.writeFileSync(join(reports, "environment.json"), JSON.stringify(metadata, null, 2));
-    for (const name of ["lint", "fix", "format", "full"]) await withDaemons(name, () => measure(name));
-    console.log("Benchmark complete:", reports);
+    const rows = ["Size | Task | Mode | Mean s | Median s | SD s | Peak CLI MiB | vs base | vs default", "---|---|---|---:|---:|---:|---:|---:|---:"];
+    for (const profile of sizes) rows.push(...(await benchmark(profile)));
+    const status = process.exitCode ? "Partial benchmark" : "Benchmark complete";
+    fs.writeFileSync(join(reports, "summary.md"), "# " + status + "\n\n" + rows.join("\n") + "\n");
+    console.log(status + ":", reports);
+} catch (error) {
+    if (reports) fs.rmSync(reports, { recursive: true, force: true });
+    throw error;
 } finally {
     if (cleanupFailed) console.error(`Retained sandbox: ${sandbox}`);
     else {
