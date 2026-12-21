@@ -8,16 +8,21 @@ import { dirname, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { profiles, prepareCorpus } from "./profiles.js";
+import { demos, extract, profiles, prepareCorpus } from "./profiles.js";
+import { invalidFiles, checkProtection } from "./demo.js";
 
 const run = promisify(execFile);
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 
 const loopback = "127.0.0.1";
 const [baseRef, candidateRef, option, size] = process.argv.slice(2);
+const demo = option === "--demo";
+const timedSizes = [...Object.keys(profiles), "jenkins"];
+const projects = Object.keys(demos);
+const selected = (demo && projects.includes(size)) || (option === "--size" && timedSizes.includes(size));
 assert(
-    process.argv.length === 4 || (process.argv.length === 6 && option === "--size" && Object.hasOwn(profiles, size)),
-    "Usage: node scripts/benchmark/run.js <baseline> <candidate> [--size " + Object.keys(profiles).join("|") + "]",
+    process.argv.length === 4 || (process.argv.length === 6 && selected),
+    `Usage: node scripts/benchmark/run.js <baseline> <candidate> [--size ${timedSizes.join("|")} | --demo ${projects.join("|")}]`,
 );
 const sizes = size ? [size] : Object.keys(profiles);
 const modules = join(repo, "node_modules");
@@ -35,7 +40,7 @@ for (const rev of [baseline, candidate]) {
 }
 const variants = [
     { dir: "baseline", revision: baseline, flags: [] },
-    { dir: "default", revision: candidate, flags: [] },
+    ...(demo ? [] : [{ dir: "default", revision: candidate, flags: [] }]),
     { dir: "validated", revision: candidate, flags: ["--validatesyntax"] },
 ];
 const sandbox = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "ngl-benchmark-")));
@@ -169,6 +174,7 @@ function classifyFailure(error, label, dir) {
         const files = Object.values(JSON.parse(error.stdout).files);
         const failures = files.flatMap((file) => file.errors.filter((e) => e.rule === "NglFixValidationError"));
         if (failures.some((e) => e.fixValidation?.reason !== "syntax_error")) throw new Error(`${label}/${dir}: verification unavailable`);
+        if (failures.length && demo && dir === "validated") return error;
         if (failures.length) assert.fail(`${dir}: ${failures.length} syntax rejections`);
     }
     throw new Error(`${label}/${dir}: exit ${error.code ?? error.signal}, stderr: ${error.stderr || error.message}`);
@@ -202,6 +208,7 @@ async function inspect(variant, label, seed, flags) {
     const report = JSON.parse(stdout);
     const after = snapshot(sample);
     assert.deepEqual([...after.keys()], [...before.keys()]);
+    if (demo) return { before, after, report };
     const changed = [...after.keys()].filter((id) => !after.get(id).equals(before.get(id)));
     const updated = [];
     for (const [file, entry] of Object.entries(report.files)) {
@@ -282,7 +289,7 @@ async function checkJobDsl() {
 
 const workloads = { lint: [], fix: ["--fix"], format: ["--format"] };
 async function preflight(profile) {
-    const { checkJobDsl: jobDsl, count } = profiles[profile];
+    const jobDsl = profile === "jenkins";
     const blocked = new Map();
     for (const [task, flags] of Object.entries(workloads)) {
         try {
@@ -292,7 +299,7 @@ async function preflight(profile) {
                 await checkJobDsl();
                 continue;
             }
-            const expected = { lint: 0, fix: jobDsl ? count : undefined };
+            const expected = { lint: 0, fix: jobDsl ? demos.jenkins.count : undefined };
             await compare(task, pristine, flags, expected[task]);
         } catch (error) {
             if (!(error instanceof assert.AssertionError)) throw error;
@@ -342,9 +349,20 @@ function reportRows(profile, workload, results) {
 
 async function benchmark(profile) {
     console.log("Checking", profile);
-    prepareCorpus(profiles[profile], pristine);
-    assert.equal(snapshot(pristine).size, profiles[profile].count);
-    const blocked = await withDaemons(profile + "-preflight", () => preflight(profile));
+    if (demo || profile === "jenkins") extract(demos[profile], pristine);
+    else prepareCorpus(profile, pristine);
+    const files = snapshot(pristine);
+    assert.equal(files.size, profiles[profile] ?? demos[profile].count);
+    const validated = variants.at(-1);
+    const checks = await withDaemons(profile + "-preflight", async () => {
+        assert.deepEqual(await invalidFiles(validated.port, pristine, files), [], "Invalid original sources");
+        if (!demo) return preflight(profile);
+        const base = await inspect(variants[0], "fix", pristine, workloads.fix);
+        const result = await inspect(validated, "fix", pristine, workloads.fix);
+        return checkProtection(validated, variants[0], base, result);
+    });
+    if (demo) return checks;
+    const blocked = checks;
     const rows = [];
     for (const [task, flags] of Object.entries(workloads)) {
         if (blocked.has(task)) {
@@ -374,7 +392,7 @@ try {
         fs.copyFileSync(join(product, "lib/.groovylintrc-recommended.json"), join(variant.cwd, ".groovylintrc.json"));
         fs.copyFileSync(join(product, "lib/.groovylintrc-format.json"), join(variant.cwd, ".groovylintrc-format.json"));
     }
-    const hyperfine = execFileSync("hyperfine", ["--version"], { cwd: sandbox, env, encoding: "utf8" }).trim();
+    const hyperfine = demo ? undefined : execFileSync("hyperfine", ["--version"], { cwd: sandbox, env, encoding: "utf8" }).trim();
     const metadata = {
         baseline,
         candidate,
@@ -383,21 +401,23 @@ try {
         hyperfine,
         platform: process.platform,
         arch: process.arch,
-        profiles: sizes.map((name) => ({
-            name,
-            count: profiles[name].count,
-            archive: profiles[name].source.archive,
-            sha256: profiles[name].source.sha256,
-        })),
+        profiles: sizes.map((name) => ({ name, count: profiles[name] ?? demos[name].count })),
+        archives: Object.entries(demos)
+            .filter(([name]) => !size || !Object.hasOwn(demos, size) || name === size)
+            .map(([, { source }]) => ({ archive: source.archive, sha256: source.sha256 })),
     };
     console.log(metadata);
     reports = fs.mkdtempSync(join(tmpdir(), "ngl-reports-"));
     fs.writeFileSync(join(reports, "environment.json"), JSON.stringify(metadata, null, 2));
-    const rows = ["Size | Task | Mode | Mean s | Median s | SD s | Peak CLI MiB | vs base | vs default", "---|---|---|---:|---:|---:|---:|---:|---:"];
+    const rows = demo
+        ? []
+        : ["Size | Task | Mode | Mean s | Median s | SD s | Peak CLI MiB | vs base | vs default", "---|---|---|---:|---:|---:|---:|---:|---:"];
     for (const profile of sizes) rows.push(...(await benchmark(profile)));
-    const status = process.exitCode ? "Partial benchmark" : "Benchmark complete";
-    fs.writeFileSync(join(reports, "summary.md"), "# " + status + "\n\n" + rows.join("\n") + "\n");
-    console.log(status + ":", reports);
+    const status = demo ? "Demonstration complete" : "Benchmark complete";
+    const heading = process.exitCode ? "Partial benchmark" : status;
+    fs.writeFileSync(join(reports, "summary.md"), "# " + heading + "\n\n" + rows.join("\n") + "\n");
+    if (demo) console.log(rows.join("\n"));
+    console.log(heading + ":", reports);
 } catch (error) {
     if (reports) fs.rmSync(reports, { recursive: true, force: true });
     throw error;
