@@ -22,13 +22,16 @@ The benchmark checkout needs installed npm dependencies and both commits. All th
 The runner executes JavaScript and Java from both commits. Use trusted inputs only.
 
 ```sh
-# Start in the benchmark checkout.
+# Start in a full clone of vjda/npm-groovy-lint on benchmarks/pr-640-syntax-validation.
+npm ci
 runner="$PWD/scripts/benchmark/run.js"
-baseline=2f860ef312c8ace064e259e32bc626625e22a079
-candidate=a1d4fc5d713760884dcb4704793068af1e160fb5
+baseline=52f0a31158b53eddfccaad0929d3e6f5c0986e74
+candidate=57094bd79a8fd555f57dd36a5956efe9489b0d55
 cd /path/to/archives
 node "$runner" "$baseline" "$candidate" --demo apache-groovy
-node "$runner" "$baseline" "$candidate" --size small
+# Reference timings: Node 24.24.0 and JDK 21.0.13.
+node "$runner" "$baseline" "$candidate"
+node "$runner" "$baseline" "$candidate" --size jenkins
 ```
 
 ## Reproduce invalid fixes
@@ -56,13 +59,13 @@ Each sample contains the previous one. Timing uses files of at most 2 KiB under 
 The 4:1:5 split fits the eligible files in the three pinned releases.
 This measures scaling by file count for small files, not performance on arbitrary project trees.
 Demonstrations retain the original samples, including test and integration sources for Apache Groovy and Gradle.
-The timing pool starts with 570 files. The fixed exclusion list in `profiles.js` names 11 exceptions for baseline `2f860ef`.
+The timing pool starts with 570 files. We froze the 11 exclusions in `profiles.js` after testing the earlier baseline `2f860ef`.
 Ten files alternated between two outputs during repeated formatting passes. Fixing or formatting `Ignore.groovy` produced invalid syntax.
 These exclusions apply only to timing. The demonstrations use the original selection without exclusions.
 The runner never changes the sample after observing a failure.
 
 Omit `--size` to run all four profiles. Use Node 24 and Java 21 for this reference run.
-For the reduced compatibility matrix, run `--size medium` with Node 22 / Java 17 and Node 24 / Java 25.
+For the compatibility matrix, run `--size medium` with Node 22.16.0 / Java 17.0.6 and Node 24.24.0 / Java 25.0.5.
 Select each runtime pair in your shell. Run one benchmark at a time on an otherwise idle machine.
 
 Use `--size jenkins` separately to reproduce the original 327-file timing and its additional checks.
